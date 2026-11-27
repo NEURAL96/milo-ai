@@ -6,6 +6,8 @@ MILO is a Windows desktop companion. Its UI runs in a Tauri window, and a bundle
 
 The installer build needs Node.js/npm, Python 3.14, Rust with the MSVC toolchain, and the Visual Studio C++ Build Tools with a Windows SDK. Tauri also needs WebView2. Its normal installer mode downloads the WebView2 bootstrapper when the runtime is missing.
 
+The desktop app starts and monitors its bundled backend, retrying if startup fails or the process exits. Backend diagnostics are written to `%LOCALAPPDATA%\com.milo.companion\logs\backend.log`.
+
 From the repository root in PowerShell:
 
 ```powershell

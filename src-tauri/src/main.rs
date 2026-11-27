@@ -2,18 +2,33 @@
 
 use std::{
     fs::{self, OpenOptions},
+    io::{BufRead, BufReader, Write},
     net::{SocketAddr, TcpStream},
     process::{Child, Command, Stdio},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     time::{Duration, Instant},
 };
 use tauri::{Manager, RunEvent};
 
-struct BackendProcess(Mutex<Child>);
+struct RunningBackend {
+    child: Child,
+    last_healthy_at: Instant,
+}
+
+struct BackendProcess {
+    child: Mutex<Option<RunningBackend>>,
+    shutting_down: AtomicBool,
+}
 
 #[tauri::command]
 fn save_window_position(app: tauri::AppHandle, x: i32, y: i32) -> Result<(), String> {
-    let directory = app.path().app_local_data_dir().map_err(|error| error.to_string())?;
+    let directory = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|error| error.to_string())?;
     fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     fs::write(directory.join("widget-position.txt"), format!("{x},{y}"))
         .map_err(|error| error.to_string())
@@ -36,9 +51,25 @@ fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
-fn backend_is_listening() -> bool {
+fn backend_is_healthy() -> bool {
     let address = SocketAddr::from(([127, 0, 0, 1], 8765));
-    TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_ok()
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, Duration::from_millis(250)) else {
+        return false;
+    };
+    if stream
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .is_err()
+        || stream
+            .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:8765\r\nConnection: close\r\n\r\n")
+            .is_err()
+    {
+        return false;
+    }
+
+    let mut status = String::new();
+    BufReader::new(stream)
+        .read_line(&mut status)
+        .is_ok_and(|_| status.starts_with("HTTP/1.1 200 "))
 }
 
 fn ollama_is_listening() -> bool {
@@ -53,7 +84,8 @@ fn start_ollama() {
 
     let mut candidates = vec![std::path::PathBuf::from("ollama.exe")];
     if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-        candidates.push(std::path::PathBuf::from(local_app_data).join("Programs/Ollama/ollama.exe"));
+        candidates
+            .push(std::path::PathBuf::from(local_app_data).join("Programs/Ollama/ollama.exe"));
     }
     if let Some(program_files) = std::env::var_os("ProgramFiles") {
         candidates.push(std::path::PathBuf::from(program_files).join("Ollama/ollama.exe"));
@@ -76,7 +108,7 @@ fn start_ollama() {
 fn wait_for_backend(timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if backend_is_listening() {
+        if backend_is_healthy() {
             return true;
         }
         std::thread::sleep(Duration::from_millis(200));
@@ -84,12 +116,12 @@ fn wait_for_backend(timeout: Duration) -> bool {
     false
 }
 
-fn start_backend(app: &tauri::App) -> Result<Child, Box<dyn std::error::Error>> {
+fn start_backend(app: &tauri::AppHandle) -> Result<Option<Child>, Box<dyn std::error::Error>> {
     // If a previous MILO backend is still holding the port (e.g. a hot reload),
     // reuse it instead of spawning a second process that cannot bind.
-    if backend_is_listening() {
+    if backend_is_healthy() {
         eprintln!("MILO backend already listening on 127.0.0.1:8765 - reusing it");
-        return Err("backend already running".into());
+        return Ok(None);
     }
 
     let (program, args, working_directory) = if cfg!(debug_assertions) {
@@ -145,7 +177,115 @@ fn start_backend(app: &tauri::App) -> Result<Child, Box<dyn std::error::Error>> 
         .stderr(Stdio::from(stderr))
         .spawn()?;
 
-    Ok(child)
+    Ok(Some(child))
+}
+
+fn log_backend_event(app: &tauri::AppHandle, message: &str) {
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let directory = app.path().app_local_data_dir()?.join("logs");
+        fs::create_dir_all(&directory)?;
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(directory.join("backend.log"))?;
+        writeln!(log, "{message}")?;
+        Ok(())
+    })();
+
+    if let Err(error) = result {
+        eprintln!("Could not write MILO backend log: {error}");
+    }
+}
+
+fn supervise_backend(app: tauri::AppHandle) {
+    loop {
+        let state = app.state::<BackendProcess>();
+        if state.shutting_down.load(Ordering::Relaxed) {
+            break;
+        }
+
+        let should_start = match state.child.lock() {
+            Ok(mut child) => match child.as_mut() {
+                Some(running) => match running.child.try_wait() {
+                    Ok(None) => {
+                        if backend_is_healthy() {
+                            running.last_healthy_at = Instant::now();
+                            false
+                        } else if running.last_healthy_at.elapsed() < Duration::from_secs(60) {
+                            false
+                        } else {
+                            log_backend_event(
+                                &app,
+                                "MILO backend was unhealthy for 60 seconds; restarting",
+                            );
+                            let _ = running.child.kill();
+                            let _ = running.child.wait();
+                            *child = None;
+                            true
+                        }
+                    }
+                    Ok(Some(status)) => {
+                        log_backend_event(
+                            &app,
+                            &format!("MILO backend exited with {status}; restarting"),
+                        );
+                        *child = None;
+                        true
+                    }
+                    Err(error) => {
+                        log_backend_event(
+                            &app,
+                            &format!("Could not check MILO backend process: {error}; restarting"),
+                        );
+                        *child = None;
+                        true
+                    }
+                },
+                None => true,
+            },
+            Err(error) => {
+                eprintln!("Could not access MILO backend process state: {error}");
+                break;
+            }
+        };
+
+        if should_start {
+            match start_backend(&app) {
+                Ok(Some(mut child)) => {
+                    if state.shutting_down.load(Ordering::Relaxed) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    match state.child.lock() {
+                        Ok(mut running) => {
+                            *running = Some(RunningBackend {
+                                child,
+                                last_healthy_at: Instant::now(),
+                            })
+                        }
+                        Err(error) => {
+                            eprintln!("Could not store MILO backend process: {error}");
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    while backend_is_healthy() && !state.shutting_down.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_secs(1));
+                    }
+                }
+                Err(error) => log_backend_event(
+                    &app,
+                    &format!("MILO backend start failed: {error}; retrying"),
+                ),
+            }
+        }
+
+        std::thread::sleep(Duration::from_secs(2));
+    }
 }
 
 fn main() {
@@ -153,7 +293,10 @@ fn main() {
         .setup(|app| {
             if let Ok(directory) = app.path().app_local_data_dir() {
                 if let Ok(position) = fs::read_to_string(directory.join("widget-position.txt")) {
-                    let mut values = position.trim().split(',').filter_map(|part| part.parse::<i32>().ok());
+                    let mut values = position
+                        .trim()
+                        .split(',')
+                        .filter_map(|part| part.parse::<i32>().ok());
                     if let (Some(x), Some(y)) = (values.next(), values.next()) {
                         if let Some(window) = app.get_webview_window("main") {
                             let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
@@ -162,22 +305,23 @@ fn main() {
                 }
             }
             start_ollama();
-            match start_backend(app) {
-                Ok(backend) => {
-                    app.manage(BackendProcess(Mutex::new(backend)));
-                }
-                Err(error) => {
-                    // A backend that is already running is fine; anything else
-                    // is worth knowing about but must not block the window.
-                    eprintln!("MILO backend start skipped: {error}");
-                }
-            }
+            app.manage(BackendProcess {
+                child: Mutex::new(None),
+                shutting_down: AtomicBool::new(false),
+            });
+            let handle = app.handle().clone();
+            std::thread::spawn(move || supervise_backend(handle));
 
             // Surface the window only once the API answers, so the first paint
             // is not a glass shell with failing requests.
             if let Some(window) = app.get_webview_window("main") {
                 std::thread::spawn(move || {
-                    wait_for_backend(Duration::from_secs(45));
+                    if !wait_for_backend(Duration::from_secs(45)) {
+                        log_backend_event(
+                            &window.app_handle(),
+                            "MILO backend did not become ready within 45 seconds",
+                        );
+                    }
                     let _ = window.show();
                     let _ = window.set_focus();
                 });
@@ -192,9 +336,12 @@ fn main() {
     app.run(|handle, event| {
         if matches!(event, RunEvent::Exit) {
             if let Some(backend) = handle.try_state::<BackendProcess>() {
-                if let Ok(mut child) = backend.0.lock() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                backend.shutting_down.store(true, Ordering::Relaxed);
+                if let Ok(mut child) = backend.child.lock() {
+                    if let Some(mut child) = child.take() {
+                        let _ = child.child.kill();
+                        let _ = child.child.wait();
+                    }
                 }
             }
         }
